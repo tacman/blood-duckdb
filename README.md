@@ -54,11 +54,22 @@ You need libduckdb. On macOS: `brew install duckdb`. On Linux, unpack `libduckdb
 [DuckDB's releases](https://github.com/duckdb/duckdb/releases) into `/usr/local/lib`.
 
 ```sh
-blood pkg add github:tacman/blood-duckdb@v0.1.0 --allow-ffi
+blood pkg add github:tacman/blood-duckdb@v0.1.0 --name duckdb --caps Clock,Fs --allow-ffi
+blood pkg add sql --caps Clock
 ```
 
-That adds `Dep { name: "duckdb", ..., allow_ffi: true }`. The package's only unsafe code is the C shim
-in `shim/duckdb_shim.c`, which is why it needs `allow_ffi`. Blood code holds no raw pointers.
+That gives `package.blood`:
+
+```blood
+deps: [
+    Dep { name: "duckdb", source: .Git { url: "https://github.com/tacman/blood-duckdb.git", tag: "v0.1.0" }, caps: [.Clock, .Fs], allow_ffi: true }
+    Dep { name: "sql", source: .Blood, caps: [.Clock] }
+]
+```
+
+Add `sql` too, since your code calls `sql.query_as` and the rest directly. The package's only unsafe code
+is the C shim in `shim/duckdb_shim.c`, which is why it needs `allow_ffi`. Blood code holds no raw
+pointers.
 
 ## Layers
 
