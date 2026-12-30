@@ -1,0 +1,22 @@
+/// DuckDB adapter for Blood's `sql.Db` (`namespace duckdb`), over the DuckDB C API through a
+/// small C shim (`shim/duckdb_shim.c`). Uses no `std.Unsafe`. Downstream packages opt in with
+/// `Dep { name: "duckdb", allow_ffi: true }`.
+Package {
+    name: "duckdb"
+    version: "0.1.0"
+    caps: [.Clock, .Fs]
+    test_caps: [.Env, .Scheduler]
+    deps: [Dep { name: "sql", source: .Blood, caps: [.Clock] }]
+    ffi: Ffi {
+        symbols: ["bdk_*"]
+        common: Link {
+            c_sources: ["shim/duckdb_shim.c"]
+            include_dirs: ["vendor/include"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
+            libs: ["duckdb"]
+        }
+        macos: Link {
+            ld_flags: ["-L/opt/homebrew/lib", "-Wl,-rpath,/opt/homebrew/lib"]
+        }
+    }
+}

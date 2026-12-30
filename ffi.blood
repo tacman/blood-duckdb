@@ -1,0 +1,48 @@
+/// C-ABI bindings to `shim/duckdb_shim.c` (`bdk_*`), which wraps the DuckDB C API.
+///
+/// Trust boundary: linking this package compiles `duckdb_shim.c` and links the system `libduckdb`,
+/// native code Blood does not sandbox (downstream `Dep { allow_ffi: true }`). Every raw operation
+/// is `priv`, so code outside this package reaches DuckDB only through the `Memory`, `MemoryWith` and
+/// `Open` layers. Blood code here uses no `std.Unsafe`: handles cross as `u64`, text and bytes as
+/// slices, and results come back packed into Blood-owned buffers.
+///
+/// `Sys` is `shareable`: the shim keeps no global state, and the layers serialize every call on one
+/// DuckDB connection under a `std.sync.Mutex` (a DuckDB database is thread-safe; one connection
+/// must not be used by two threads at once).
+///
+/// Wire `provide { duckdb.Sys, duckdb.Memory }` (or `Open`/`MemoryWith`) at the program root.
+namespace duckdb
+
+pub shareable extern service Sys {
+    priv fn open(path: [u8], flags: u32, threads: u64, allowed: [u8], mut db: u64, mut err: [u8], mut err_len: u64, mut err_kind: i32) -> i32 = "bdk_open"
+    priv fn close(db: u64) = "bdk_close"
+    priv fn connect(db: u64, mut conn: u64) -> i32 = "bdk_connect"
+    priv fn disconnect(conn: u64) = "bdk_disconnect"
+    priv fn interrupt(conn: u64) = "bdk_interrupt"
+    priv fn version(mut out: [u8], mut out_len: u64) -> i32 = "bdk_version"
+    priv fn script(conn: u64, sql: [u8], mut err: [u8], mut err_len: u64, mut err_kind: i32) -> i32 = "bdk_script"
+    priv fn prepare(conn: u64, sql: [u8], mut stmt: u64, mut nparams: u64, mut err: [u8], mut err_len: u64, mut err_kind: i32) -> i32 = "bdk_prepare"
+    priv fn finalize(stmt: u64) = "bdk_finalize"
+    priv fn clear_bindings(stmt: u64) -> i32 = "bdk_clear_bindings"
+    priv fn bind_null(stmt: u64, i: u64) -> i32 = "bdk_bind_null"
+    priv fn bind_bool(stmt: u64, i: u64, v: u8) -> i32 = "bdk_bind_bool"
+    priv fn bind_i64(stmt: u64, i: u64, v: i64) -> i32 = "bdk_bind_i64"
+    priv fn bind_f64(stmt: u64, i: u64, v: f64) -> i32 = "bdk_bind_f64"
+    priv fn bind_text(stmt: u64, i: u64, v: [u8]) -> i32 = "bdk_bind_text"
+    priv fn bind_blob(stmt: u64, i: u64, v: [u8]) -> i32 = "bdk_bind_blob"
+    priv fn execute(stmt: u64, mut res: u64, mut changes: i64, mut ncols: u64, mut err: [u8], mut err_len: u64, mut err_kind: i32) -> i32 = "bdk_execute"
+    priv fn result_free(res: u64) = "bdk_result_free"
+    priv fn column_name(res: u64, col: u64, mut out: [u8], mut out_len: u64) -> i32 = "bdk_column_name"
+    priv fn fetch(res: u64, mut out: [u8], mut out_len: u64, mut rows: u64) -> i32 = "bdk_fetch"
+    priv fn appender_open(conn: u64, table: [u8], mut app: u64, mut err: [u8], mut err_len: u64, mut err_kind: i32) -> i32 = "bdk_appender_open"
+    priv fn appender_row(app: u64, row: [u8], mut err: [u8], mut err_len: u64, mut err_kind: i32) -> i32 = "bdk_appender_row"
+    priv fn appender_close(app: u64, commit: u8, mut err: [u8], mut err_len: u64, mut err_kind: i32) -> i32 = "bdk_appender_close"
+}
+
+/// The linked DuckDB library's version, such as `v2.0.1`.
+pub fn library_version() -> str needs { Sys } {
+    let buf: Vec<u8> = Vec.filled<u8>(64u64, 0u8)
+    let n: u64 = 0
+    let _ = Sys.version(mut buf, mut n)
+    std.text.from_utf8_lossy(buf.view_of()[0..std.num.min(n, 64u64)])
+}

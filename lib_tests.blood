@@ -1,0 +1,7 @@
+namespace duckdb
+
+test "links libduckdb and reads its version" {
+    provide { Sys } {
+        assert library_version().starts_with("v")
+    }
+}

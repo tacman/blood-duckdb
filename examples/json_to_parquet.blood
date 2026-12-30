@@ -1,0 +1,77 @@
+/// Read JSON files with SQL, then save them as Parquet.
+///
+/// The Blood version of the "Read JSON files with SQL" example in thomas-0816/pdo-duckdb-php. It writes
+/// a JSON Lines log file, queries it straight from disk with `SELECT * FROM 'logs.json'` into a typed
+/// `Log` struct, saves it as a zstd-compressed Parquet file with `COPY ... TO`, and reads that back.
+///
+///     blood run duckdb_examples.main [-- FOLDER]
+///
+/// FOLDER (absolute; default `$TMPDIR/blood-duckdb-demo`) is the only folder DuckDB may touch: every
+/// other file, the network and extension installs stay refused.
+namespace duckdb_examples
+
+@derive(Eq, Show, sql.Row)
+priv struct Log {
+    priv level: str,
+    priv log: str,
+}
+
+@derive(Eq, Show, sql.Row)
+priv struct LevelCount {
+    priv level: str,
+    priv n: i64,
+}
+
+priv fn demo_folder() -> str needs { std.sys.Env } {
+    let a = std.os.args()
+    if a.len() > 0u64 { return a[0u64].clone() }
+    let tmp = std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
+    std.path.join(tmp, "blood-duckdb-demo")
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(std.bytes.of_str("$line\n").view_of())?
+}
+
+pub fn main() fails { std.sys.IoError, sql.Error } {
+    provide { std.sys.Host, duckdb.Sys } {
+        let dir = demo_folder()
+        if !std.path.is_abs(dir) {
+            std.sys.Stdio.eprintln("FOLDER must be an absolute path")
+            fail sql.Error.Usage
+        }
+        std.sys.Fs.make_dir_all(dir)?
+        let json = std.path.join(dir, "logs.json")
+        let parquet = std.path.join(dir, "logs.parquet")
+        std.sys.write_text(json, """
+            {"level":"info","log":"log text"}
+            {"level":"warn","log":"log text 2"}
+            {"level":"info","log":"log text 3"}
+        """)?
+
+        provide { duckdb.Open(":memory:", allow_dirs: [dir.clone()]) } {
+            say("DuckDB ${duckdb.library_version()}, reading $json")?
+
+            // Query the file in place, as if it were a table.
+            let logs = sql.query_as<Log>("SELECT level, log FROM read_json(?) ORDER BY log", [sql.text(json)])?
+            for l in logs { say("  ${l.level}: ${l.log}")? }
+
+            let counts = sql.query_as<LevelCount>("SELECT level, count(*) AS n FROM read_json(?) GROUP BY level ORDER BY level", [sql.text(json)])?
+            for c in counts { say("  ${c.n} × ${c.level}")? }
+
+            // Save it as Parquet. COPY takes no parameters, so the folder is quoted into the SQL.
+            sql.exec_script("COPY (SELECT * FROM read_json('${quote(json)}')) TO '${quote(parquet)}' (FORMAT parquet, COMPRESSION zstd)")?
+            let n = sql.scalar<i64>("SELECT count(*) FROM read_parquet(?)", [sql.text(parquet)])?
+            say("wrote $n rows to $parquet")?
+
+            // Anything outside FOLDER stays out of reach.
+            let outside = try sql.scalar<i64>("SELECT count(*) FROM read_csv('/etc/hosts')", [])
+            say("reading /etc/hosts: ${if outside.is_err() { "refused" } else { "allowed (unexpected)" }}")?
+
+            if logs.len() != 3u64 || n != 3 || outside.is_ok() { fail sql.Error.Internal }
+        }
+    }
+}
+
+/// Double single quotes for a SQL string literal.
+priv fn quote(s: str) -> str { s.replace("'", "''") }

@@ -1,0 +1,125 @@
+/// Public `sql.Db` and `Engine` layers over DuckDB.
+namespace duckdb
+
+/// Statements each connection keeps prepared (`sql.StmtCache.Lru` default capacity).
+pub const DEFAULT_STMT_CACHE_CAP: u64 = 64u64
+
+/// DuckDB-specific operations beside `sql.Db`, provided by every layer here.
+pub service Engine {
+    /// Append `rows` to `table` with DuckDB's Appender, much faster than `INSERT` for loading.
+    /// Each `sql.Record` holds one value per column, in the table's column order. All or nothing:
+    /// on failure no row is kept. Runs inside the open transaction, if there is one.
+    fn append(table: str, rows: [sql.Record]) -> u64 fails { sql.Error }
+    /// DuckDB's message for the most recent failure on this database (`""` when none yet).
+    fn last_error() -> str
+}
+
+/// Options for `MemoryWith`.
+@derive(Eq, Show)
+pub struct MemoryOptions {
+    /// DuckDB worker threads (`0` lets DuckDB choose).
+    pub threads: u64 = 0u64,
+    /// Prepared-statement cache policy (`Lru { cap: 0 }` fails `sql.Error.Usage`).
+    pub stmt_cache: sql.StmtCache = .Lru { cap: DEFAULT_STMT_CACHE_CAP },
+    /// Forward-only migrations applied with `sql.migrate` before the scope starts.
+    pub migrations: Vec<sql.Migration> = [],
+}
+
+/// Options for `Open`.
+@derive(Eq, Show)
+pub struct OpenOptions {
+    /// Open with DuckDB's `access_mode = READ_ONLY`: every write fails, and other processes may
+    /// read the same file at the same time.
+    pub read_only: bool = false,
+    /// DuckDB worker threads (`0` lets DuckDB choose).
+    pub threads: u64 = 0u64,
+    /// Folders SQL may read and write files in (`read_json`, `read_parquet`, `COPY ... TO`). DuckDB's
+    /// external access otherwise stays off: no other files, no network, no extension installs.
+    pub allow_dirs: Vec<str> = [],
+    /// Prepared-statement cache policy (`Lru { cap: 0 }` fails `sql.Error.Usage`).
+    pub stmt_cache: sql.StmtCache = .Lru { cap: DEFAULT_STMT_CACHE_CAP },
+    /// Forward-only migrations applied with `sql.migrate` before the scope starts.
+    pub migrations: Vec<sql.Migration> = [],
+}
+
+priv layer PoolDb(pool: Pool): sql.Db needs { Sys } {
+    fn dialect() -> sql.Dialect { .Duckdb }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } { pool_run(pool, tx, kind, s, params, stmt_id)? }
+    fn exec_script(s: str) fails { sql.Error } { pool_exec_script(pool, s)? }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { pool_begin(pool, mode)? }
+    fn commit(tx_id: u64) fails { sql.Error } { pool_commit(pool, tx_id)? }
+    fn rollback(tx_id: u64) fails { sql.Error } { pool_rollback(pool, tx_id)? }
+}
+
+priv fn open_migrated(path: str, read_only: bool, threads: u64, allow_dirs: [str], stmt_cache: sql.StmtCache, migrations: [sql.Migration]) -> Pool needs { Sys } fails { sql.Error } {
+    let cap = stmt_cache.cap()?
+    let pool = pool_open(path, read_only, threads, allow_dirs, cap)?
+    errdefer pool_close(move pool)
+    if migrations.len() > 0u64 {
+        pool_migrate(pool, migrations)?
+    }
+    move pool
+}
+
+priv fn pool_migrate(pool: Pool, migrations: [sql.Migration]) needs { Sys } fails { sql.Error } {
+    provide { PoolDb(pool) } {
+        let _ = sql.migrate(migrations)?
+    }
+}
+
+priv fn open_memory_with(options: MemoryOptions) -> Pool needs { Sys } fails { sql.Error } {
+    open_migrated("", false, options.threads, [], options.stmt_cache, options.migrations.view_of())?
+}
+
+priv fn open_file(path: str, options: OpenOptions) -> Pool needs { Sys, std.sys.Fs } fails { sql.Error } {
+    let p = if path == ":memory:" { "" } else { path }
+    open_migrated(p, options.read_only, options.threads, options.allow_dirs.view_of(), options.stmt_cache, options.migrations.view_of())?
+}
+
+/// A fresh, private in-memory database (DuckDB's `:memory:`) with default options. It reaches no
+/// file, network or extension: the whole database lives in this process and ends with the scope.
+pub layer Memory: sql.Db, Engine needs { Sys } fails { sql.Error } {
+    let pool: Pool = pool_open("", false, 0u64, [], DEFAULT_STMT_CACHE_CAP)?
+    defer pool_close(move pool)
+
+    fn dialect() -> sql.Dialect { .Duckdb }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } { pool_run(pool, tx, kind, s, params, stmt_id)? }
+    fn exec_script(s: str) fails { sql.Error } { pool_exec_script(pool, s)? }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { pool_begin(pool, mode)? }
+    fn commit(tx_id: u64) fails { sql.Error } { pool_commit(pool, tx_id)? }
+    fn rollback(tx_id: u64) fails { sql.Error } { pool_rollback(pool, tx_id)? }
+    fn append(table: str, rows: [sql.Record]) -> u64 fails { sql.Error } { pool_append(pool, table, rows)? }
+    fn last_error() -> str { pool_last_error(pool) }
+}
+
+/// Like `Memory`, with `MemoryOptions` (pass labeled fields, such as `MemoryWith(migrations: m)`).
+pub layer MemoryWith(options: MemoryOptions): sql.Db, Engine needs { Sys } fails { sql.Error } {
+    let pool: Pool = open_memory_with(options)?
+    defer pool_close(move pool)
+
+    fn dialect() -> sql.Dialect { .Duckdb }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } { pool_run(pool, tx, kind, s, params, stmt_id)? }
+    fn exec_script(s: str) fails { sql.Error } { pool_exec_script(pool, s)? }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { pool_begin(pool, mode)? }
+    fn commit(tx_id: u64) fails { sql.Error } { pool_commit(pool, tx_id)? }
+    fn rollback(tx_id: u64) fails { sql.Error } { pool_rollback(pool, tx_id)? }
+    fn append(table: str, rows: [sql.Record]) -> u64 fails { sql.Error } { pool_append(pool, table, rows)? }
+    fn last_error() -> str { pool_last_error(pool) }
+}
+
+/// A DuckDB database file at `path` (created if missing, unless `read_only`), or `":memory:"` for
+/// an in-memory database that may still use `allow_dirs`. Needs `std.sys.Fs`, so a program can only
+/// open files when it holds file access.
+pub layer Open(path: str, options: OpenOptions): sql.Db, Engine needs { Sys, std.sys.Fs } fails { sql.Error } {
+    let pool: Pool = open_file(path, options)?
+    defer pool_close(move pool)
+
+    fn dialect() -> sql.Dialect { .Duckdb }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } { pool_run(pool, tx, kind, s, params, stmt_id)? }
+    fn exec_script(s: str) fails { sql.Error } { pool_exec_script(pool, s)? }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { pool_begin(pool, mode)? }
+    fn commit(tx_id: u64) fails { sql.Error } { pool_commit(pool, tx_id)? }
+    fn rollback(tx_id: u64) fails { sql.Error } { pool_rollback(pool, tx_id)? }
+    fn append(table: str, rows: [sql.Record]) -> u64 fails { sql.Error } { pool_append(pool, table, rows)? }
+    fn last_error() -> str { pool_last_error(pool) }
+}

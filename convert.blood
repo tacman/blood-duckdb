@@ -1,0 +1,129 @@
+/// Conversions between `sql.Val` and the shim's packed cells, and the shim's error kinds.
+namespace duckdb
+
+priv const TAG_NULL: u8 = 0u8
+priv const TAG_BOOL: u8 = 1u8
+priv const TAG_INT: u8 = 2u8
+priv const TAG_REAL: u8 = 3u8
+priv const TAG_TEXT: u8 = 4u8
+priv const TAG_BYTES: u8 = 5u8
+priv const TAG_UNSUPPORTED: u8 = 6u8
+
+/// Size of the buffer each call lends the shim for an error message.
+priv const ERR_CAP: u64 = 1024u64
+
+/// One DuckDB error: the `sql.Error` it maps to and DuckDB's message.
+@derive(Eq, Show)
+priv struct Failure {
+    kind: sql.Error,
+    message: str,
+}
+
+/// Map a shim `BDK_E_*` kind to `sql.Error`.
+priv fn error_from_kind(kind: i32) -> sql.Error {
+    match kind {
+        1i32 => .Connection,
+        2i32 => .Busy,
+        3i32 => .Timeout,
+        4i32 => .UniqueViolation,
+        5i32 => .ForeignKeyViolation,
+        6i32 => .Constraint,
+        7i32 => .Syntax { at: 0u64 },
+        9i32 => .Decode,
+        10i32 => .Transaction,
+        11i32 => .Usage,
+        _ => .Internal,
+    }
+}
+
+priv fn err_text(buf: [u8], len: u64) -> str {
+    std.text.from_utf8_lossy(buf[0..std.num.min(len, buf.len())])
+}
+
+/// Bind `v` as parameter `i` (1-based) of `stmt`.
+priv fn bind_val(stmt: u64, i: u64, v: sql.Val) -> i32 needs { Sys } fails { sql.Error } {
+    match v {
+        .Null => Sys.bind_null(stmt, i),
+        .Bool(b) => Sys.bind_bool(stmt, i, if b { 1u8 } else { 0u8 }),
+        .Int(n) => Sys.bind_i64(stmt, i, n),
+        .Real(f) => Sys.bind_f64(stmt, i, f),
+        .Text(s) => Sys.bind_text(stmt, i, s),
+        .Bytes(b) => Sys.bind_blob(stmt, i, b),
+        // A DuckDB-tagged value binds as its text form; DuckDB casts it to the parameter's type.
+        .Ext { dialect, bytes, .. } => {
+            if dialect != sql.Dialect.Duckdb { fail .Usage }
+            Sys.bind_text(stmt, i, bytes)
+        },
+    }
+}
+
+/// Pack one value for the appender (the same tags as result cells).
+priv fn pack_val(mut out: Vec<u8>, v: sql.Val) fails { sql.Error } {
+    match v {
+        .Null => out.push(TAG_NULL),
+        .Bool(b) => {
+            out.push(TAG_BOOL)
+            out.push(if b { 1u8 } else { 0u8 })
+        },
+        .Int(n) => {
+            out.push(TAG_INT)
+            out.push_u64_le(n.to_u64())
+        },
+        .Real(f) => {
+            out.push(TAG_REAL)
+            out.push_u64_le(std.f64.to_bits(f))
+        },
+        .Text(s) => pack_len(mut out, TAG_TEXT, std.bytes.of_str(s).view_of())?,
+        .Bytes(b) => pack_len(mut out, TAG_BYTES, b.view_of())?,
+        .Ext { dialect, bytes, .. } => {
+            if dialect != sql.Dialect.Duckdb { fail .Usage }
+            pack_len(mut out, TAG_TEXT, bytes.view_of())?
+        },
+    }
+}
+
+priv fn pack_len(mut out: Vec<u8>, tag: u8, b: [u8]) fails { sql.Error } {
+    if b.len() > std.u32.MAX.to_u64() { fail .Usage }
+    out.push(tag)
+    out.push_u32_le(b.len().to_u32())
+    out.push_bytes(b)
+}
+
+/// Decode `rows` rows of `ncols` packed cells from `buf`, appending to `items`.
+priv fn unpack_rows(buf: [u8], rows: u64, ncols: u64, mut items: Vec<sql.Record>) fails { sql.Error } {
+    let r = std.bytes.Reader.new(buf)
+    for _ in 0u64..rows {
+        let vals: Vec<sql.Val> = Vec.with_capacity<sql.Val>(ncols)
+        for _ in 0u64..ncols {
+            vals.push(unpack_cell(mut r)?)
+        }
+        items.push(sql.Record { vals })
+    }
+    if !r.is_empty() { fail .Internal }
+}
+
+priv fn unpack_cell(mut r: std.bytes.Reader) -> sql.Val fails { sql.Error } {
+    let .Some(tag) = r.u8() else { fail .Internal }
+    if tag == TAG_NULL { return .Null }
+    if tag == TAG_BOOL {
+        let .Some(b) = r.u8() else { fail .Internal }
+        return .Bool(b != 0u8)
+    }
+    if tag == TAG_INT {
+        let .Some(n) = r.i64_le() else { fail .Internal }
+        return .Int(n)
+    }
+    if tag == TAG_REAL {
+        let .Some(bits) = r.u64_le() else { fail .Internal }
+        return .Real(std.f64.from_bits(bits))
+    }
+    let .Some(len) = r.u32_le() else { fail .Internal }
+    let .Some(body) = r.take(len.to_u64()) else { fail .Internal }
+    if tag == TAG_TEXT {
+        let s = std.text.from_utf8_slice(body) catch { std.Malformed { .. } => fail sql.Error.Decode }
+        return .Text(s)
+    }
+    if tag == TAG_BYTES { return .Bytes(body.to_vec()) }
+    // TAG_UNSUPPORTED (LIST, STRUCT, MAP, ...): cast the column to VARCHAR or JSON in SQL.
+    fail .Decode
+}

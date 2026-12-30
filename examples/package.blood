@@ -1,0 +1,10 @@
+/// Example programs for the `duckdb` package. Run the demo with `blood run duckdb_examples.main`.
+Package {
+    name: "duckdb_examples"
+    entry: "duckdb_examples.main"
+    caps: [.Clock, .Env, .Fs, .Stdio]
+    deps: [
+        Dep { name: "duckdb", source: .Path { path: ".." }, caps: [.Clock, .Fs], allow_ffi: true }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+    ]
+}

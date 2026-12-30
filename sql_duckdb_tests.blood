@@ -1,0 +1,457 @@
+/// End-to-end tests for the `duckdb` `sql.Db` layers. Tests named as in `pkg/sql/sqlite`'s
+/// `sql_sqlite_tests.blood` are ports of those tests to DuckDB, so a shared adapter suite can take
+/// them over later.
+namespace duckdb
+
+@derive(Eq, Show, sql.Row)
+priv struct Todo {
+    priv id: i64,
+    priv title: str,
+    priv note: Option<str>,
+    priv done: bool,
+    @sql.Row(column: "ord")
+    priv order: i64,
+}
+
+@derive(Eq, Show, sql.Row)
+priv struct AllTypes {
+    priv id: i64,
+    priv flag: bool,
+    priv num: i64,
+    priv ratio: f64,
+    priv label: str,
+    priv empty_blob: Vec<u8>,
+    priv data_blob: Vec<u8>,
+    priv missing: Option<str>,
+}
+
+@derive(Copy, Eq, Show)
+priv struct AppErr {
+    priv code: i64,
+}
+
+priv fn err_of<T>(r: Result<T, sql.Error>) -> Option<sql.Error> {
+    match r {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e),
+    }
+}
+
+priv fn tq(s: str, params: [sql.Val]) -> sql.Query {
+    let parts = std.text.split(s, "?")
+    let b: sql.QueryBuilder = sql.begin(params.len(), s.len())
+    for i in 0u64..parts.len() {
+        b.lit(parts[i])
+        if i < params.len() {
+            b.push_val(params[i].clone())
+        }
+    }
+    b.finish()
+}
+
+priv fn db_rows_at(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.Rows needs { sql.Db } fails { sql.Error } {
+    match sql.Db.run(tx, kind, s, params, stmt_id)? {
+        sql.BatchOut.Rows { rows } => move rows,
+        sql.BatchOut.Exec { .. } => fail sql.Error.Internal,
+    }
+}
+
+priv fn db_changes_at(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> i64 needs { sql.Db } fails { sql.Error } {
+    match sql.Db.run(tx, kind, s, params, stmt_id)? {
+        sql.BatchOut.Exec { changes } => changes,
+        sql.BatchOut.Rows { .. } => fail sql.Error.Internal,
+    }
+}
+
+priv fn db_query(s: str, params: [sql.Val]) -> sql.Rows needs { sql.Db } fails { sql.Error } {
+    db_rows_at(.Auto, .Query, s, params, 0u64)?
+}
+
+priv fn db_exec(s: str, params: [sql.Val]) -> i64 needs { sql.Db } fails { sql.Error } {
+    db_changes_at(.Auto, .Exec, s, params, 0u64)?
+}
+
+priv fn db_tx_query(tx_id: u64, s: str, params: [sql.Val]) -> sql.Rows needs { sql.Db } fails { sql.Error } {
+    db_rows_at(.In(tx_id), .Query, s, params, 0u64)?
+}
+
+priv fn db_tx_exec(tx_id: u64, s: str, params: [sql.Val]) -> i64 needs { sql.Db } fails { sql.Error } {
+    db_changes_at(.In(tx_id), .Exec, s, params, 0u64)?
+}
+
+priv fn setup_todos() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("""
+        CREATE SEQUENCE todo_ids;
+        CREATE TABLE todos (
+            id BIGINT PRIMARY KEY DEFAULT nextval('todo_ids'),
+            title VARCHAR NOT NULL UNIQUE,
+            note VARCHAR,
+            done BOOLEAN NOT NULL,
+            ord BIGINT NOT NULL
+        );
+    """)?
+}
+
+priv fn insert_todo(title: str, ord: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec(
+        "INSERT INTO todos(title, note, done, ord) VALUES(?, NULL, ?, ?)",
+        [sql.text(title), sql.bool(false), sql.int(ord)],
+    )?
+}
+
+priv fn tx_early_return(stop_early: bool) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.tx(|mut tx: sql.Tx| -> i64 {
+        let _ = tx.exec(
+            tq("INSERT INTO todos(title, note, done, ord) VALUES(?, NULL, false, 1)", [sql.text("first")]),
+        )?
+        if stop_early { return 11 }
+        let _ = tx.exec(
+            tq("INSERT INTO todos(title, note, done, ord) VALUES(?, NULL, false, 2)", [sql.text("second")]),
+        )?
+        22
+    })?
+}
+
+priv fn run_nested_inner_ok() needs { sql.Db } fails { sql.Error } {
+    sql.tx(|mut inner: sql.Tx| -> () {
+        let _ = inner.exec(tq("INSERT INTO todos(title, note, done, ord) VALUES(?, NULL, false, 2)", [sql.text("inner")]))?
+    })?
+}
+
+test "Memory CRUD, Row derive, scalars, RETURNING, and dialect" {
+    provide { Sys, Memory } {
+        assert sql.Db.dialect() == sql.Dialect.Duckdb
+        setup_todos()?
+
+        assert sql.scalar<i64>("SELECT count(*) FROM todos", [])? == 0
+        assert sql.scalar_opt<i64>("SELECT id FROM todos WHERE title = ?", [sql.text("none")])? is .None
+        assert sql.scalar_opt<i64>("SELECT NULL", [])? is .None
+        assert (try sql.query_one<Todo>("SELECT id, title, note, done, ord FROM todos", [])) is .Err(sql.Error.NotFound)
+        assert sql.query_opt<Todo>("SELECT id, title, note, done, ord FROM todos", [])? is .None
+
+        let note: Option<str> = .Some("oat")
+        let one = sql.returning_one<Todo>(
+            "INSERT INTO todos(title, note, done, ord) VALUES(?, ?, ?, ?) RETURNING id, title, note, done, ord",
+            [sql.text("buy milk"), sql.ToVal.to_val(note)?, sql.bool(false), sql.int(10)],
+        )?
+        assert one.title == "buy milk"
+        assert one.note == .Some("oat")
+        assert !one.done
+        assert one.order == 10
+
+        let many = sql.returning_all<Todo>(
+            "INSERT INTO todos(title, note, done, ord) VALUES(?, NULL, ?, ?), (?, ?, ?, ?) RETURNING id, title, note, done, ord",
+            [
+                sql.text("write tests"), sql.bool(true), sql.int(20),
+                sql.text("ship pr"), sql.text("soon"), sql.bool(false), sql.int(30),
+            ],
+        )?
+        assert many.len() == 2u64
+        assert many[0u64].done && many[0u64].note is .None
+        assert many[1u64].title == "ship pr"
+
+        let all = sql.query_as<Todo>("SELECT id, title, note, done, ord FROM todos ORDER BY ord ASC", [])?
+        assert all.len() == 3u64
+        assert all[0u64].title == "buy milk"
+        assert all[2u64].title == "ship pr"
+
+        let updated = sql.returning_opt<Todo>(
+            "UPDATE todos SET done = ? WHERE title = ? RETURNING id, title, note, done, ord",
+            [sql.bool(true), sql.text("buy milk")],
+        )?
+        assert updated is .Some(u) && u.done
+        let miss = sql.returning_opt<Todo>(
+            "UPDATE todos SET done = ? WHERE title = ? RETURNING id, title, note, done, ord",
+            [sql.bool(true), sql.text("missing")],
+        )?
+        assert miss is .None
+
+        let fetched = sql.query_one<Todo>("SELECT id, title, note, done, ord FROM todos WHERE id = ?", [sql.int(one.id)])?
+        assert fetched.done
+        assert sql.scalar<str>("SELECT title FROM todos WHERE id = ?", [sql.int(one.id)])? == "buy milk"
+        assert sql.scalar_opt<i64>("SELECT max(ord) FROM todos", [])? == .Some(30)
+
+        let deleted = sql.exec("DELETE FROM todos WHERE ord >= ?", [sql.int(20)])?
+        assert deleted == 2
+        assert sql.scalar<i64>("SELECT count(*) FROM todos", [])? == 1
+    }
+}
+
+test "all six non-Ext sql.Val variants round-trip through Memory and VARCHAR stays valid UTF-8" {
+    provide { Sys, Memory } {
+        sql.exec_script("""
+            CREATE SEQUENCE val_ids;
+            CREATE TABLE vals (
+                id BIGINT PRIMARY KEY DEFAULT nextval('val_ids'),
+                flag BOOLEAN NOT NULL,
+                num BIGINT NOT NULL,
+                ratio DOUBLE NOT NULL,
+                label VARCHAR NOT NULL,
+                empty_blob BLOB NOT NULL,
+                data_blob BLOB NOT NULL,
+                missing VARCHAR
+            );
+        """)?
+        let utf8 = "café naïve — 日本語 🌍 (longer than inline string)"
+        let payload: [u8; 4] = [0u8, 1u8, 0x80u8, 0xffu8]
+        let row_min = sql.returning_one<AllTypes>(
+            "INSERT INTO vals(flag, num, ratio, label, empty_blob, data_blob, missing) VALUES(?, ?, ?, ?, ?, ?, ?) RETURNING id, flag, num, ratio, label, empty_blob, data_blob, missing",
+            [sql.bool(true), sql.int(std.i64.MIN), sql.real(3.25), sql.text(utf8), sql.bytes([]), sql.bytes(payload), sql.null()],
+        )?
+        assert row_min.flag
+        assert row_min.num == std.i64.MIN
+        assert row_min.ratio == 3.25
+        assert row_min.label == utf8
+        assert row_min.empty_blob.len() == 0u64
+        assert std.bytes.eq(row_min.data_blob.view_of(), payload)
+        assert row_min.missing is .None
+
+        let row_max = sql.returning_one<AllTypes>(
+            "INSERT INTO vals(flag, num, ratio, label, empty_blob, data_blob, missing) VALUES(?, ?, ?, ?, ?, ?, ?) RETURNING id, flag, num, ratio, label, empty_blob, data_blob, missing",
+            [sql.bool(false), sql.int(std.i64.MAX), sql.real(-0.5), sql.text(""), sql.bytes([]), sql.bytes([42u8]), sql.text("present")],
+        )?
+        assert !row_max.flag
+        assert row_max.num == std.i64.MAX
+        assert row_max.ratio == -0.5
+        assert row_max.label == ""
+        assert row_max.missing == .Some("present")
+
+        // DuckDB keeps VARCHAR valid UTF-8: casting bytes FF FE to text gives their escaped form.
+        assert sql.scalar<str>("SELECT '\\xFF\\xFE'::BLOB::VARCHAR", [])? == "\\xFF\\xFE"
+    }
+}
+
+test "transactions commit, roll back on error, and honor closure-local return" {
+    provide { Sys, Memory } {
+        setup_todos()?
+
+        let c = sql.tx_write(|mut tx: sql.Tx| -> i64 {
+            let _ = tx.exec(tq("INSERT INTO todos(title, note, done, ord) VALUES(?, NULL, false, 1)", [sql.text("committed")]))?
+            tx.scalar<i64>(sql.frag("SELECT count(*) FROM todos"))?
+        })?
+        assert c == 1
+
+        let aborted_code: i64 = try {
+            sql.tx(|mut tx: sql.Tx| -> () {
+                let _ = tx.exec(tq("INSERT INTO todos(title, note, done, ord) VALUES(?, NULL, false, 2)", [sql.text("rolled-back")]))?
+                fail AppErr { code: 99 }
+            })?
+            0
+        } catch {
+            AppErr { code } => code,
+            _ => ?,
+        }
+        assert aborted_code == 99
+        assert sql.scalar<i64>("SELECT count(*) FROM todos", [])? == 1
+
+        let got = tx_early_return(true)?
+        assert got == 11
+        assert sql.scalar<i64>("SELECT count(*) FROM todos", [])? == 2
+
+        // `sql.InTx` used flat runs helpers inside the open transaction.
+        sql.tx_write(|mut tx: sql.Tx| -> () {
+            provide { sql.InTx(tx.id()) } {
+                let _ = insert_todo("via-intx", 10)?
+            }
+        })?
+        assert sql.scalar<i64>("SELECT count(*) FROM todos WHERE title = ?", [sql.text("via-intx")])? == 1
+    }
+}
+
+test "nested transactions fail Usage because DuckDB has no savepoints" {
+    provide { Sys, Memory } {
+        setup_todos()?
+        let r = try {
+            sql.tx_write(|mut tx: sql.Tx| -> () {
+                provide { sql.InTx(tx.id()) } {
+                    let _ = insert_todo("outer", 1)?
+                    run_nested_inner_ok()?
+                }
+            })?
+        }
+        assert err_of(r) == .Some(sql.Error.Usage)
+        // The whole outer transaction rolled back, and the connection is still usable.
+        assert sql.scalar<i64>("SELECT count(*) FROM todos", [])? == 0
+        assert insert_todo("after", 2)? == 1
+    }
+}
+
+test "tx_id is monotonic and non-reused, stale IDs fail, and overlapping begin fails Busy" {
+    provide { Sys, Memory } {
+        setup_todos()?
+
+        assert (try db_tx_exec(999u64, "INSERT INTO todos(title, note, done, ord) VALUES('x', NULL, false, 1)", [])) is .Err(sql.Error.Transaction)
+        assert (try sql.Db.commit(0u64)) is .Err(sql.Error.Transaction)
+        assert (try sql.Db.rollback(1u64)) is .Err(sql.Error.Transaction)
+
+        let id1 = sql.Db.begin(.Deferred)?
+        assert id1 != 0u64
+        assert err_of(try sql.Db.begin(.Immediate)) == .Some(sql.Error.Busy)
+        assert err_of(try db_exec("SELECT 1", [])) == .Some(sql.Error.Busy)
+        assert err_of(try sql.Db.commit(id1 + 1u64)) == .Some(sql.Error.Transaction)
+        assert err_of(try sql.Db.rollback(id1 + 1u64)) == .Some(sql.Error.Transaction)
+        assert err_of(try db_tx_query(id1 + 1u64, "SELECT 1", [])) == .Some(sql.Error.Transaction)
+
+        let _ = db_tx_exec(id1, "INSERT INTO todos(title, note, done, ord) VALUES('t1', NULL, false, 1)", [])?
+        sql.Db.commit(id1)?
+        assert err_of(try sql.Db.commit(id1)) == .Some(sql.Error.Transaction)
+        assert err_of(try sql.Db.rollback(id1)) == .Some(sql.Error.Transaction)
+        assert err_of(try db_tx_exec(id1, "DELETE FROM todos", [])) == .Some(sql.Error.Transaction)
+
+        let id2 = sql.Db.begin(.Exclusive)?
+        assert id2 > id1
+        sql.Db.rollback(id2)?
+        let id3 = sql.Db.begin(.ReadOnly)?
+        assert id3 > id2
+        // A READ ONLY transaction refuses writes.
+        assert err_of(try db_tx_exec(id3, "DELETE FROM todos", [])) != .None
+        sql.Db.rollback(id3)?
+
+        let dup = err_of(try sql.exec("INSERT INTO todos(title, note, done, ord) VALUES('t1', NULL, false, 2)", []))
+        assert dup == .Some(sql.Error.UniqueViolation)
+
+        sql.exec_script("CREATE TABLE p(id INTEGER PRIMARY KEY); CREATE TABLE c(pid INTEGER REFERENCES p(id));")?
+        assert err_of(try sql.exec("INSERT INTO c(pid) VALUES(999)", [])) == .Some(sql.Error.ForeignKeyViolation)
+        assert err_of(try sql.exec("INSERT INTO p(id) VALUES(NULL)", [])) == .Some(sql.Error.Constraint)
+
+        assert err_of(try sql.exec("INSERT INTO p(id) VALUES(?)", [])) == .Some(sql.Error.Usage)
+        assert err_of(try sql.exec("INSERT INTO p(id) VALUES(?)", [sql.int(1), sql.int(2)])) == .Some(sql.Error.Usage)
+        assert err_of(try db_query("SELEC 1", [])) == .Some(sql.Error.Syntax { at: 0u64 })
+        assert err_of(try db_query("SELECT * FROM nowhere", [])) == .Some(sql.Error.Usage)
+        assert Engine.last_error().contains("nowhere")
+
+        assert sql.exec("INSERT INTO p(id) VALUES(1)", [])? == 1
+    }
+}
+
+test "uncommitted transaction is cleaned up on provide exit" {
+    provide { Sys } {
+        provide { Memory } {
+            let _ = sql.Db.begin(.Immediate)?
+            // Leaving the scope with the transaction open must not hang or leak.
+        }
+        assert true
+    }
+}
+
+test "DuckDB types arrive as sql.Val: exact decimals and dates as text, ENUM and UUID too" {
+    provide { Sys, Memory } {
+        let r = db_query("SELECT 12.50::DECIMAL(12,2) AS d, DATE '2026-09-01' AS day, TIMESTAMP '2026-12-30 16:20:01.25' AS ts, 'b'::ENUM('a','b') AS e, '6ba7b810-9dad-11d1-80b4-00c04fd430c8'::UUID AS u, 18446744073709551615::UBIGINT AS big, 170141183460469231731687303715884105727::HUGEINT AS huge", [])?
+        assert r.columns == ["d", "day", "ts", "e", "u", "big", "huge"]
+        let v = r.items[0u64].vals.view_of()
+        assert v[0u64] == sql.text("12.50")
+        assert v[1u64] == sql.text("2026-09-01")
+        assert v[2u64] == sql.text("2026-12-30 16:20:01.25")
+        assert v[3u64] == sql.text("b")
+        assert v[4u64] == sql.text("6ba7b810-9dad-11d1-80b4-00c04fd430c8")
+        assert v[5u64] == sql.text("18446744073709551615")
+        assert v[6u64] == sql.text("170141183460469231731687303715884105727")
+        // Nested types need a cast; without one the row fails Decode and says why.
+        assert err_of(try db_query("SELECT [1, 2] AS l", [])) == .Some(sql.Error.Decode)
+        assert Engine.last_error().contains("VARCHAR")
+        assert sql.scalar<str>("SELECT [1, 2]::VARCHAR", [])? == "[1, 2]"
+        // `?1` reuse and `$1` both bind natively.
+        assert sql.scalar<i64>("SELECT ?1 + ?1", [sql.int(21)])? == 42
+        assert sql.scalar<i64>("SELECT $1 * $2", [sql.int(6), sql.int(7)])? == 42
+    }
+}
+
+test "Engine.append loads rows all or nothing, inside a transaction too" {
+    provide { Sys, Memory } {
+        sql.exec_script("CREATE TABLE readings(sensor VARCHAR NOT NULL, seq BIGINT NOT NULL, value DOUBLE)")?
+        let rows: Vec<sql.Record> = []
+        for i in 0i64..5000i64 {
+            rows.push(sql.Record { vals: [sql.text("s${i % 3}"), sql.int(i), if i % 10 == 0 { sql.null() } else { sql.real(i.to_f64() / 2.0) }] })
+        }
+        assert Engine.append("readings", rows.view_of())? == 5000u64
+        assert sql.scalar<i64>("SELECT count(*) FROM readings", [])? == 5000
+        assert sql.scalar<i64>("SELECT count(*) FROM readings WHERE value IS NULL", [])? == 500
+
+        // A bad row (NULL into NOT NULL) keeps none of the batch.
+        let bad: Vec<sql.Record> = [
+            sql.Record { vals: [sql.text("ok"), sql.int(1), sql.real(1.0)] },
+            sql.Record { vals: [sql.null(), sql.int(2), sql.real(2.0)] },
+        ]
+        assert err_of(try Engine.append("readings", bad.view_of())) != .None
+        assert sql.scalar<i64>("SELECT count(*) FROM readings", [])? == 5000
+
+        // Inside a transaction the appended rows roll back with it.
+        let r: Option<()> = try {
+            sql.tx_write(|mut tx: sql.Tx| -> () {
+                let _ = Engine.append("readings", [sql.Record { vals: [sql.text("tx"), sql.int(9), sql.real(9.0)] }])?
+                fail AppErr { code: 1 }
+            })?
+        }
+        assert r is .None
+        assert sql.scalar<i64>("SELECT count(*) FROM readings WHERE sensor = 'tx'", [])? == 0
+        assert err_of(try Engine.append("no such table", [])) == .Some(sql.Error.Usage)
+    }
+}
+
+test "MemoryWith applies migrations and statement-cache options" {
+    let migs: Vec<sql.Migration> = [
+        sql.Migration { version: 1, name: "items", up: "CREATE TABLE items(id INTEGER PRIMARY KEY, name VARCHAR NOT NULL)" },
+        sql.Migration { version: 2, name: "seed", up: "INSERT INTO items VALUES (1, 'alpha'); INSERT INTO items VALUES (2, 'beta')" },
+    ]
+    provide { Sys, MemoryWith(migrations: migs, stmt_cache: .Lru { cap: 2u64 }) } {
+        assert sql.scalar<i64>("SELECT count(*) FROM items", [])? == 2
+        assert sql.scalar<i64>("SELECT max(version) FROM schema_migrations", [])? == 2
+        // Cached statements: same id and SQL hit, different SQL misses, eviction past cap.
+        for i in 0u64..5u64 {
+            let rows = db_rows_at(.Auto, .Query, "SELECT name FROM items WHERE id = ?", [sql.int(1)], 7u64)?
+            assert rows.items[0u64].vals[0u64] == sql.text("alpha")
+            let _ = db_rows_at(.Auto, .Query, "SELECT ${i}", [], 100u64 + i)?
+        }
+    }
+    provide { Sys } {
+        assert (try provide_with_zero_cache()) is .Err(sql.Error.Usage)
+    }
+}
+
+priv fn provide_with_zero_cache() needs { Sys } fails { sql.Error } {
+    provide { MemoryWith(stmt_cache: .Lru { cap: 0u64 }) } { }
+}
+
+test "Memory reaches no files and refuses extension installs" {
+    provide { Sys, Memory } {
+        assert err_of(try db_query("SELECT * FROM read_csv('/etc/hosts')", [])) == .Some(sql.Error.Usage)
+        assert Engine.last_error().contains("disabled by configuration")
+        assert err_of(try sql.exec_script("INSTALL httpfs")) == .Some(sql.Error.Usage)
+        assert err_of(try sql.exec_script("SET enable_external_access = true")) == .Some(sql.Error.Usage)
+    }
+}
+
+test "Open persists a file across reopen, read_only refuses writes, and allow_dirs opens one folder" {
+    provide { Sys, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("duckdb-test")?
+        defer std.r#test.TempDir.close(move dir) catch { _ => () }
+        let path = dir.join("app.duckdb")?
+
+        provide { Open(path, .{}) } {
+            sql.exec_script("CREATE TABLE kept(n INTEGER); INSERT INTO kept VALUES (1), (2), (3)")?
+        }
+        provide { Open(path, read_only: true) } {
+            assert sql.scalar<i64>("SELECT sum(n) FROM kept", [])? == 6
+            assert err_of(try sql.exec("INSERT INTO kept VALUES (4)", [])) != .None
+        }
+
+        let data = dir.join("data")?
+        std.sys.Fs.make_dir_all(data)?
+        std.sys.write_text(std.path.join(data, "logs.json"), "{\"log\":\"log text\"}\n{\"log\":\"log text 2\"}\n")?
+        provide { Open(":memory:", allow_dirs: [data.clone()]) } {
+            let logs = sql.query_as<Log>("SELECT log FROM read_json(?) ORDER BY log", [sql.text(std.path.join(data, "logs.json"))])?
+            assert logs.len() == 2u64
+            assert logs[1u64].log == "log text 2"
+            let parquet = std.path.join(data, "logs.parquet")
+            sql.exec_script("COPY (SELECT * FROM '${std.path.join(data, "logs.json")}') TO '$parquet' (COMPRESSION zstd)")?
+            assert sql.scalar<i64>("SELECT count(*) FROM read_parquet(?)", [sql.text(parquet)])? == 2
+            // Outside the allowed folder stays refused.
+            assert err_of(try db_query("SELECT * FROM read_csv('/etc/hosts')", [])) == .Some(sql.Error.Usage)
+        }
+    }
+}
+
+@derive(Eq, Show, sql.Row)
+priv struct Log {
+    priv log: str,
+}

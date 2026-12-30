@@ -1,0 +1,315 @@
+/// One DuckDB database with one connection, shared under a `std.sync.Mutex`.
+///
+/// Every `sql.Db` operation locks the connection for its whole call. A transaction owns the
+/// connection from `begin` until `commit` or `rollback`: `TxScope.In(tx_id)` calls run inside it,
+/// and `TxScope.Auto` calls made while it is open fail with `sql.Error.Busy`.
+namespace duckdb
+
+priv const FLAG_READ_ONLY: u32 = 1u32
+priv const FETCH_START: u64 = 65_536u64
+
+@derive(Eq, Show)
+priv struct CachedStmt {
+    id: u64,
+    sql: str,
+    stmt: u64,
+    nparams: u64,
+}
+
+@derive(Eq, Show)
+priv struct ConnState {
+    conn: u64,
+    cache: Vec<CachedStmt>,
+    cache_cap: u64,
+    /// The open transaction's ID, or 0.
+    active: u64,
+    next_id: u64,
+    last_error: str,
+}
+
+priv struct Pool {
+    db: u64,
+    state: std.sync.Mutex<ConnState>,
+}
+
+/// Render `dirs` as a DuckDB list literal, each with a trailing `/` (so `/data` cannot match `/database`).
+priv fn dir_list(dirs: [str]) -> str fails { sql.Error } {
+    if dirs.len() == 0u64 { return "" }
+    let out: str = "["
+    for i in 0u64..dirs.len() {
+        let d = dirs[i]
+        if d.is_empty() || d.contains("\u{0}") { fail .Usage }
+        if i > 0u64 { out.push(", ") }
+        out.push("'")
+        out.push(d.replace("'", "''"))
+        if !d.ends_with("/") { out.push("/") }
+        out.push("'")
+    }
+    out.push("]")
+    out
+}
+
+priv fn pool_open(path: str, read_only: bool, threads: u64, allow_dirs: [str], cache_cap: u64) -> Pool needs { Sys } fails { sql.Error } {
+    if path.contains("\u{0}") { fail .Usage }
+    let allowed = dir_list(allow_dirs)?
+    let db: u64 = 0
+    let err: Vec<u8> = Vec.filled<u8>(ERR_CAP, 0u8)
+    let err_len: u64 = 0
+    let kind: i32 = 0
+    let flags: u32 = if read_only { FLAG_READ_ONLY } else { 0u32 }
+    if Sys.open(path, flags, threads, allowed, mut db, mut err, mut err_len, mut kind) != 0i32 {
+        fail error_from_kind(kind)
+    }
+    let conn: u64 = 0
+    if Sys.connect(db, mut conn) != 0i32 {
+        Sys.close(db)
+        fail .Connection
+    }
+    Pool {
+        db,
+        state: std.sync.Mutex.new<ConnState>(ConnState {
+            conn,
+            cache: [],
+            cache_cap,
+            active: 0u64,
+            next_id: 1u64,
+            last_error: "",
+        }),
+    }
+}
+
+priv fn pool_close(move p: Pool) needs { Sys } {
+    let Pool { db, state } = move p
+    let st = std.sync.Mutex.into_inner<ConnState>(move state)
+    if st.active != 0u64 {
+        let _ = run_script(mut st, "ROLLBACK") catch { _ => () }
+    }
+    clear_cache(mut st)
+    Sys.disconnect(st.conn)
+    Sys.close(db)
+}
+
+priv fn clear_cache(mut st: ConnState) needs { Sys } {
+    for c in st.cache { Sys.finalize(c.stmt) }
+    st.cache.clear()
+}
+
+/// Run a script on the locked connection, recording DuckDB's message on failure.
+priv fn run_script(mut st: ConnState, s: str) needs { Sys } fails { sql.Error } {
+    let err: Vec<u8> = Vec.filled<u8>(ERR_CAP, 0u8)
+    let err_len: u64 = 0
+    let kind: i32 = 0
+    if Sys.script(st.conn, s, mut err, mut err_len, mut kind) != 0i32 {
+        st.last_error = err_text(err.view_of(), err_len)
+        fail error_from_kind(kind)
+    }
+}
+
+priv fn check_scope(st: ConnState, tx: sql.TxScope) fails { sql.Error } {
+    match tx {
+        .Auto => if st.active != 0u64 { fail .Busy },
+        .In(id) => if id == 0u64 || id != st.active { fail .Transaction },
+    }
+}
+
+/// A prepared statement for `s`: from the cache when `stmt_id != 0`, else freshly prepared.
+/// Returns `(stmt, nparams, cached)`; the caller finalizes an uncached statement.
+priv fn get_stmt(mut st: ConnState, s: str, stmt_id: u64) -> (u64, u64, bool) needs { Sys } fails { sql.Error } {
+    let cacheable = stmt_id != 0u64 && st.cache_cap > 0u64
+    if cacheable {
+        for i in 0u64..st.cache.len() {
+            if st.cache[i].id == stmt_id && st.cache[i].sql == s {
+                let hit = std.Vec.remove(mut st.cache, i) catch { std.NotFound { .. } => fail sql.Error.Internal }
+                let out = (hit.stmt, hit.nparams, true)
+                st.cache.push(move hit)
+                return out
+            }
+        }
+    }
+    let stmt: u64 = 0
+    let nparams: u64 = 0
+    let err: Vec<u8> = Vec.filled<u8>(ERR_CAP, 0u8)
+    let err_len: u64 = 0
+    let kind: i32 = 0
+    if Sys.prepare(st.conn, s, mut stmt, mut nparams, mut err, mut err_len, mut kind) != 0i32 {
+        st.last_error = err_text(err.view_of(), err_len)
+        fail error_from_kind(kind)
+    }
+    if !cacheable { return (stmt, nparams, false) }
+    if st.cache.len() >= st.cache_cap {
+        let old = std.Vec.remove(mut st.cache, 0u64) catch { std.NotFound { .. } => fail sql.Error.Internal }
+        Sys.finalize(old.stmt)
+    }
+    st.cache.push(CachedStmt { id: stmt_id, sql: s.clone(), stmt, nparams })
+    (stmt, nparams, true)
+}
+
+/// True for the savepoint statements `sql.tx` sends for a nested transaction. DuckDB has no
+/// savepoints, so these fail `Usage` before reaching it, leaving the outer transaction intact.
+priv fn is_savepoint(s: str) -> bool {
+    let t = std.text.ascii_upper_str(std.text.trim_start(s))
+    t.starts_with("SAVEPOINT") || t.starts_with("RELEASE") || t.starts_with("ROLLBACK TO")
+}
+
+priv fn run_locked(mut st: ConnState, tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut needs { Sys } fails { sql.Error } {
+    check_scope(st, tx)?
+    if is_savepoint(s) {
+        st.last_error = "DuckDB has no savepoints, so transactions cannot nest"
+        fail .Usage
+    }
+    let (stmt, nparams, cached) = get_stmt(mut st, s, stmt_id)?
+    let out = try { exec_stmt(mut st, stmt, nparams, kind, params)? }
+    if !cached { Sys.finalize(stmt) }
+    match move out {
+        .Ok(o) => o,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn exec_stmt(mut st: ConnState, stmt: u64, nparams: u64, kind: sql.BatchKind, params: [sql.Val]) -> sql.BatchOut needs { Sys } fails { sql.Error } {
+    if params.len() != nparams {
+        st.last_error = "expected $nparams parameter(s), got ${params.len()}"
+        fail .Usage
+    }
+    let _ = Sys.clear_bindings(stmt)
+    for i in 0u64..params.len() {
+        if bind_val(stmt, i + 1u64, params[i])? != 0i32 {
+            st.last_error = "cannot bind parameter ${i + 1u64}"
+            fail .Usage
+        }
+    }
+    let res: u64 = 0
+    let changes: i64 = 0
+    let ncols: u64 = 0
+    let err: Vec<u8> = Vec.filled<u8>(ERR_CAP, 0u8)
+    let err_len: u64 = 0
+    let ekind: i32 = 0
+    if Sys.execute(stmt, mut res, mut changes, mut ncols, mut err, mut err_len, mut ekind) != 0i32 {
+        st.last_error = err_text(err.view_of(), err_len)
+        fail error_from_kind(ekind)
+    }
+    if kind == sql.BatchKind.Exec {
+        Sys.result_free(res)
+        return .Exec { changes }
+    }
+    let rows = try { read_rows(res, ncols)? }
+    Sys.result_free(res)
+    match move rows {
+        .Ok(r) => .Rows { rows: move r },
+        .Err(e) => {
+            if e == sql.Error.Decode { st.last_error = "a result column has a type with no sql.Val (cast it to VARCHAR or JSON)" }
+            fail e
+        },
+    }
+}
+
+priv fn read_rows(res: u64, ncols: u64) -> sql.Rows needs { Sys } fails { sql.Error } {
+    let columns: Vec<str> = Vec.with_capacity<str>(ncols)
+    let name: Vec<u8> = Vec.filled<u8>(256u64, 0u8)
+    for c in 0u64..ncols {
+        let n: u64 = 0
+        if Sys.column_name(res, c, mut name, mut n) != 0i32 {
+            name = Vec.filled<u8>(n, 0u8)
+            let _ = Sys.column_name(res, c, mut name, mut n)
+        }
+        columns.push(std.text.from_utf8_lossy(name.view_of()[0..n]))
+    }
+    let items: Vec<sql.Record> = []
+    let buf: Vec<u8> = Vec.filled<u8>(FETCH_START, 0u8)
+    loop {
+        let len: u64 = 0
+        let rows: u64 = 0
+        let rc = Sys.fetch(res, mut buf, mut len, mut rows)
+        if rc == 0i32 { break }
+        if rc == 1i32 {
+            buf = Vec.filled<u8>(len, 0u8)
+            continue
+        }
+        unpack_rows(buf.view_of()[0..len], rows, ncols, mut items)?
+    }
+    sql.Rows { columns, items }
+}
+
+priv fn pool_run(pool: Pool, tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut needs { Sys } fails { sql.Error } {
+    std.sync.Mutex.with<ConnState, sql.BatchOut>(pool.state, { mut st => run_locked(mut st, tx, kind, s, params, stmt_id)? })
+}
+
+priv fn pool_exec_script(pool: Pool, s: str) needs { Sys } fails { sql.Error } {
+    std.sync.Mutex.with<ConnState, ()>(pool.state, { mut st =>
+        if st.active != 0u64 { fail sql.Error.Busy }
+        // DDL can invalidate prepared plans.
+        clear_cache(mut st)
+        run_script(mut st, s)?
+    })
+}
+
+priv fn pool_begin(pool: Pool, mode: sql.TxMode) -> u64 needs { Sys } fails { sql.Error } {
+    std.sync.Mutex.with<ConnState, u64>(pool.state, { mut st =>
+        if st.active != 0u64 { fail sql.Error.Busy }
+        if st.next_id == std.u64.MAX { fail sql.Error.Transaction }
+        run_script(mut st, if mode == sql.TxMode.ReadOnly { "BEGIN TRANSACTION READ ONLY" } else { "BEGIN TRANSACTION" })?
+        let id = st.next_id
+        st.next_id = id + 1u64
+        st.active = id
+        id
+    })
+}
+
+priv fn pool_commit(pool: Pool, tx_id: u64) needs { Sys } fails { sql.Error } {
+    std.sync.Mutex.with<ConnState, ()>(pool.state, { mut st =>
+        if tx_id == 0u64 || st.active != tx_id { fail sql.Error.Transaction }
+        let done = try { run_script(mut st, "COMMIT")? }
+        // A failed COMMIT leaves DuckDB's transaction aborted: roll it back and retire the ID, so the
+        // caller's follow-up `rollback` fails `Transaction` and the connection stays usable.
+        if done.is_err() { let _ = run_script(mut st, "ROLLBACK") catch { _ => () } }
+        st.active = 0u64
+        match move done {
+            .Ok(_) => (),
+            .Err(e) => fail e,
+        }
+    })
+}
+
+priv fn pool_rollback(pool: Pool, tx_id: u64) needs { Sys } fails { sql.Error } {
+    std.sync.Mutex.with<ConnState, ()>(pool.state, { mut st =>
+        if tx_id == 0u64 || st.active != tx_id { fail sql.Error.Transaction }
+        st.active = 0u64
+        run_script(mut st, "ROLLBACK")?
+    })
+}
+
+priv fn pool_last_error(pool: Pool) -> str {
+    std.sync.Mutex.with<ConnState, str>(pool.state, { mut st => st.last_error.clone() })
+}
+
+/// Append `rows` to `table` through DuckDB's Appender (all or nothing), returning the row count.
+priv fn pool_append(pool: Pool, table: str, rows: [sql.Record]) -> u64 needs { Sys } fails { sql.Error } {
+    sql.validate_ident(table)?
+    std.sync.Mutex.with<ConnState, u64>(pool.state, { mut st =>
+        let app: u64 = 0
+        let err: Vec<u8> = Vec.filled<u8>(ERR_CAP, 0u8)
+        let err_len: u64 = 0
+        let kind: i32 = 0
+        if Sys.appender_open(st.conn, table, mut app, mut err, mut err_len, mut kind) != 0i32 {
+            st.last_error = err_text(err.view_of(), err_len)
+            fail error_from_kind(kind)
+        }
+        let packed: Vec<u8> = []
+        for r in rows {
+            packed.clear()
+            let ok = try {
+                for v in r.vals { pack_val(mut packed, v)? }
+            }
+            if ok.is_err() || Sys.appender_row(app, packed, mut err, mut err_len, mut kind) != 0i32 {
+                if ok.is_err() { kind = 11i32 } else { st.last_error = err_text(err.view_of(), err_len) }
+                let _ = Sys.appender_close(app, 0u8, mut err, mut err_len, mut kind)
+                fail error_from_kind(if ok.is_err() { 11i32 } else { kind })
+            }
+        }
+        if Sys.appender_close(app, 1u8, mut err, mut err_len, mut kind) != 0i32 {
+            st.last_error = err_text(err.view_of(), err_len)
+            fail error_from_kind(kind)
+        }
+        rows.len()
+    })
+}
